@@ -1,0 +1,13 @@
+plugins { id 'com.android.application' }
+android {
+    namespace 'edu.coldwallet'
+    compileSdk 34
+    defaultConfig {
+        applicationId 'edu.coldwallet'
+        minSdk 24
+        targetSdk 34
+        versionCode 1
+        versionName '1.0'
+    }
+    externalNativeBuild { cmake { path 'src/main/cpp/CMakeLists.txt' } }
+}
