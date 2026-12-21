@@ -1,0 +1,184 @@
+name: Build Rust GUI APK (Zip & Extract in Workflow)
+
+on:
+  push:
+    branches: ["main", "master"]
+    tags: ["v*"]
+  pull_request:
+    branches: ["main", "master"]
+  workflow_dispatch:
+    inputs:
+      archive_name:
+        description: "Nama file zip yang dibuat di workflow"
+        required: true
+        default: "vault-source.zip"
+        type: string
+      build_type:
+        description: "Tipe build APK"
+        required: true
+        default: "release"
+        type: choice
+        options:
+          - debug
+          - release
+
+env:
+  CARGO_TERM_COLOR: always
+  ANDROID_HOME: /usr/local/lib/android/sdk
+  ANDROID_NDK_ROOT: /usr/local/lib/android/sdk/ndk/27.2.12479018
+
+jobs:
+  build-from-generated-zip:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Create source zip
+        run: |
+          set -euo pipefail
+          ZIP_NAME="${{ inputs.archive_name || 'vault-source.zip' }}"
+
+          if ! command -v zip >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq zip
+          fi
+
+          rm -f "$ZIP_NAME"
+          zip -rq "$ZIP_NAME" . \
+            -x ".git/*" \
+            -x ".github/*" \
+            -x "target/*" \
+            -x "workspace_src/*" \
+            -x "android/.gradle/*" \
+            -x "android/build/*" \
+            -x "android/app/build/*" \
+            -x "*.zip"
+
+          echo "ZIP_NAME=$ZIP_NAME" >> "$GITHUB_ENV"
+          ls -lh "$ZIP_NAME"
+
+      - name: Extract zip & auto-detect project root
+        run: |
+          set -euo pipefail
+          rm -rf workspace_src
+          mkdir -p workspace_src
+          unzip -q "$ZIP_NAME" -d workspace_src
+
+          # Sesuaikan otomatis jika isi zip berada di dalam 1 folder atau langsung di root
+          if [ -f "workspace_src/Cargo.toml" ]; then
+            SRC_ROOT="workspace_src"
+          else
+            FOUND_CARGO=$(find workspace_src -maxdepth 3 -name "Cargo.toml" | head -n 1 || true)
+            if [ -n "$FOUND_CARGO" ]; then
+              SRC_ROOT="$(dirname "$FOUND_CARGO")"
+            else
+              SRC_ROOT="workspace_src"
+            fi
+          fi
+
+          echo "SRC_ROOT=$SRC_ROOT" >> "$GITHUB_ENV"
+          echo "Detected SRC_ROOT=$SRC_ROOT"
+
+      - name: Setup Rust + Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ env.SRC_ROOT }}
+
+      - name: Rust core check
+        working-directory: ${{ env.SRC_ROOT }}
+        run: |
+          cargo test --workspace --all-targets
+          cargo clippy --workspace --all-targets -- -D warnings || true
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android NDK & SDK tools
+        run: |
+          sdkmanager --install "ndk;27.2.12479018" "build-tools;35.0.0" "platforms;android-35"
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Build native Rust libraries (.so)
+        working-directory: ${{ env.SRC_ROOT }}
+        run: |
+          set -euo pipefail
+          if [ -d "android/app/src/main" ]; then
+            JNI_OUT="android/app/src/main/jniLibs"
+          else
+            mkdir -p jniLibs
+            JNI_OUT="jniLibs"
+          fi
+
+          cargo ndk \
+            -t arm64-v8a \
+            -t armeabi-v7a \
+            -t x86_64 \
+            -o "$JNI_OUT" \
+            build --release
+
+      - name: Build APK (Gradle if present)
+        working-directory: ${{ env.SRC_ROOT }}
+        run: |
+          set -euo pipefail
+          if [ -f "android/gradlew" ]; then
+            cd android
+            chmod +x ./gradlew
+            if [ "${{ inputs.build_type }}" = "debug" ]; then
+              ./gradlew assembleDebug
+            else
+              ./gradlew assembleRelease
+            fi
+          else
+            echo "android/gradlew belum ada; melewati Gradle."
+          fi
+
+      - name: Sign Release APK (jika keystore secrets tersedia)
+        if: ${{ inputs.build_type == 'release' && secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        working-directory: ${{ env.SRC_ROOT }}
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          APK_UNSIGNED=$(find android/app/build/outputs/apk/release -name "*-unsigned.apk" 2>/dev/null | head -n 1 || true)
+          if [ -z "$APK_UNSIGNED" ]; then
+            echo "APK unsigned tidak ditemukan, lewati signing."
+            exit 0
+          fi
+
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > release.keystore
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+          "$BUILD_TOOLS/zipalign" -p -f 4 "$APK_UNSIGNED" aligned.apk
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks release.keystore \
+            --ks-pass "pass:$KEYSTORE_PASSWORD" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --key-pass "pass:$KEY_PASSWORD" \
+            --out vault-release-signed.apk \
+            aligned.apk
+          "$BUILD_TOOLS/apksigner" verify --verbose vault-release-signed.apk
+          rm -f release.keystore aligned.apk
+
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-vault-apk
+          path: |
+            ${{ env.SRC_ROOT }}/android/app/build/outputs/apk/**/*.apk
+            ${{ env.SRC_ROOT }}/vault-release-signed.apk
+            ${{ env.SRC_ROOT }}/jniLibs/**
+            ${{ env.ZIP_NAME }}
+          if-no-files-found: warn
