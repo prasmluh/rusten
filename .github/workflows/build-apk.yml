@@ -73,8 +73,17 @@ jobs:
       - name: Install Android NDK & SDK tools
         run: |
           set -euo pipefail
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager --install "ndk;27.2.12479018" "build-tools;35.0.0" "platforms;android-35"
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/cmdline-tools/bin:$PATH"
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [ -z "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -path '*/bin/sdkmanager' -print -quit)"
+          fi
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::Android SDK command-line tools (sdkmanager) were not found"
+            exit 127
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" --install "ndk;27.2.12479018" "build-tools;35.0.0" "platforms;android-35"
 
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
