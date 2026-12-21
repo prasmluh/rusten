@@ -4,18 +4,23 @@ use chacha20poly1305::{
         stream::{DecryptorBE32, EncryptorBE32},
         KeyInit, OsRng,
     },
-    XChaCha20Poly1305, XNonce,
+    XChaCha20Poly1305,
 };
+use generic_array::{typenum::U19, GenericArray};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
 use zeroize::Zeroize;
 
 const MAGIC: &[u8; 8] = b"RKVAULT1";
 const CHUNK_SIZE: usize = 64 * 1024;
+
+fn stream_nonce(bytes: &[u8]) -> &GenericArray<u8, U19> {
+    GenericArray::<u8, U19>::from_slice(&bytes[..19])
+}
 
 #[derive(Debug, Error)]
 pub enum VaultError {
@@ -64,10 +69,11 @@ fn collect_files(
         let rel = path
             .strip_prefix(root)
             .map_err(|_| VaultError::InvalidFormat)?;
+        let rel_path = rel.to_string_lossy().replace('\\', "/");
         if path.is_dir() {
             collect_files(root, &path, out)?;
         } else if path.is_file() {
-            out.push((path, rel.to_string_lossy().replace('\\', "/")));
+            out.push((path, rel_path));
         }
     }
     Ok(())
@@ -99,7 +105,7 @@ pub fn encrypt_folder(src_dir: &Path, vault_dir: &Path, passphrase: &str) -> Res
         OsRng.fill_bytes(&mut nonce_bytes);
 
         let cipher = XChaCha20Poly1305::new((&file_key).into());
-        let mut encryptor = EncryptorBE32::from_aead(cipher, XNonce::from_slice(&nonce_bytes));
+        let mut encryptor = EncryptorBE32::from_aead(cipher, stream_nonce(&nonce_bytes));
 
         let input = File::open(src_path)?;
         let meta_len = input.metadata()?.len();
@@ -132,7 +138,7 @@ pub fn encrypt_folder(src_dir: &Path, vault_dir: &Path, passphrase: &str) -> Res
         let mut k_nonce = [0u8; 24];
         OsRng.fill_bytes(&mut k_nonce);
         let k_cipher = XChaCha20Poly1305::new((&kek).into());
-        let mut k_enc = EncryptorBE32::from_aead(k_cipher, XNonce::from_slice(&k_nonce));
+        let k_enc = EncryptorBE32::from_aead(k_cipher, stream_nonce(&k_nonce));
         let wrapped_key = k_enc
             .encrypt_last(&file_key[..])
             .map_err(|_| VaultError::Crypto)?;
@@ -154,7 +160,7 @@ pub fn encrypt_folder(src_dir: &Path, vault_dir: &Path, passphrase: &str) -> Res
     OsRng.fill_bytes(&mut m_nonce);
 
     let m_cipher = XChaCha20Poly1305::new((&kek).into());
-    let mut m_enc = EncryptorBE32::from_aead(m_cipher, XNonce::from_slice(&m_nonce));
+    let m_enc = EncryptorBE32::from_aead(m_cipher, stream_nonce(&m_nonce));
     let m_ct = m_enc
         .encrypt_last(manifest_bytes.as_slice())
         .map_err(|_| VaultError::Crypto)?;
@@ -192,8 +198,10 @@ pub fn restore_folder(vault_dir: &Path, restore_dir: &Path, passphrase: &str) ->
 
     let mut kek = derive_kek(passphrase, &salt)?;
     let m_cipher = XChaCha20Poly1305::new((&kek).into());
-    let m_dec = DecryptorBE32::from_aead(m_cipher, XNonce::from_slice(&m_nonce));
-    let manifest_plain = m_dec.decrypt_last(&m_ct).map_err(|_| VaultError::AuthFailed)?;
+    let m_dec = DecryptorBE32::from_aead(m_cipher, stream_nonce(&m_nonce));
+    let manifest_plain = m_dec
+        .decrypt_last(m_ct.as_slice())
+        .map_err(|_| VaultError::AuthFailed)?;
     let manifest: VaultManifest =
         bincode::deserialize(&manifest_plain).map_err(|_| VaultError::Codec)?;
 
@@ -221,7 +229,7 @@ pub fn restore_folder(vault_dir: &Path, restore_dir: &Path, passphrase: &str) ->
         }
         let (k_nonce, k_ct) = wrapped_raw.split_at(24);
         let k_cipher = XChaCha20Poly1305::new((&kek).into());
-        let k_dec = DecryptorBE32::from_aead(k_cipher, XNonce::from_slice(k_nonce));
+        let k_dec = DecryptorBE32::from_aead(k_cipher, stream_nonce(k_nonce));
         let mut file_key_vec = k_dec.decrypt_last(k_ct).map_err(|_| VaultError::AuthFailed)?;
         if file_key_vec.len() != 32 {
             return Err(VaultError::InvalidFormat);
@@ -236,7 +244,7 @@ pub fn restore_folder(vault_dir: &Path, restore_dir: &Path, passphrase: &str) ->
         reader.read_exact(&mut nonce_bytes)?;
 
         let cipher = XChaCha20Poly1305::new((&file_key).into());
-        let mut decryptor = DecryptorBE32::from_aead(cipher, XNonce::from_slice(&nonce_bytes));
+        let mut decryptor = DecryptorBE32::from_aead(cipher, stream_nonce(&nonce_bytes));
 
         let tmp_path = target_path.with_extension("restore_tmp");
         {
@@ -252,10 +260,18 @@ pub fn restore_folder(vault_dir: &Path, restore_dir: &Path, passphrase: &str) ->
                 let mut chunk = vec![0u8; chunk_len];
                 reader.read_exact(&mut chunk)?;
 
-                let pt = decryptor
-                    .decrypt_next(chunk.as_slice())
-                    .map_err(|_| VaultError::AuthFailed)?;
-                writer.write_all(&pt)?;
+                if reader.fill_buf()?.is_empty() {
+                    let pt = decryptor
+                        .decrypt_last(chunk.as_slice())
+                        .map_err(|_| VaultError::AuthFailed)?;
+                    writer.write_all(&pt)?;
+                    break;
+                } else {
+                    let pt = decryptor
+                        .decrypt_next(chunk.as_slice())
+                        .map_err(|_| VaultError::AuthFailed)?;
+                    writer.write_all(&pt)?;
+                }
             }
             writer.flush()?;
         }
